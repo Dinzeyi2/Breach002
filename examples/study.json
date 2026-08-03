@@ -1,0 +1,31 @@
+{
+  "business": {
+    "legal_name": "Fast Startup, Inc.",
+    "ein": "12-3456789",
+    "tax_year": 2025,
+    "tax_return_type": "1120",
+    "current_year_gross_receipts": "1200000.00",
+    "first_receipts_year": 2023
+  },
+  "projects": [{
+    "name": "New compiler",
+    "description": "Experimental compiler optimization pipeline",
+    "tax_year": 2025,
+    "four_part_test": {
+      "permissible_purpose": true,
+      "eliminates_uncertainty": true,
+      "process_of_experimentation": true,
+      "technological_in_nature": true,
+      "evidence_refs": ["github:acme/compiler#42"]
+    }
+  }],
+  "expenses": [{
+    "project_name": "New compiler",
+    "category": "wage",
+    "payee": "Engineering team",
+    "gross_amount": "400000.00",
+    "qualified_percentage": "0.80",
+    "evidence_refs": ["payroll:2025", "jira:compiler"]
+  }],
+  "prior_three_year_qres": []
+}
