@@ -1,20 +1,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from threading import RLock
 from uuid import uuid4
 
 from .models import (
+    AutoStudyCreate,
+    AutoStudyResult,
+    BillingAccess,
     ElectionCreate,
     ElectionResult,
+    EmployeeAllocation,
+    ExpenseInput,
     ExpenseResult,
     ExpenseType,
     PayrollEligibility,
+    PayrollImport,
     QuarterApply,
     QuarterResult,
     StudyCreate,
     StudyResult,
+    WorkImport,
 )
 
 CENT = Decimal("0.01")
@@ -40,7 +48,9 @@ def payroll_eligibility(payload: StudyCreate) -> PayrollEligibility:
     if not startup_age_pass:
         reasons.append("The business had gross receipts before the five-year startup window.")
     if not reasons:
-        reasons.append("The supplied gross-receipts facts satisfy the qualified-small-business screen.")
+        reasons.append(
+            "The supplied gross-receipts facts satisfy the qualified-small-business screen."
+        )
     return PayrollEligibility(
         eligible=gross_receipts_pass and startup_age_pass,
         gross_receipts_test_passes=gross_receipts_pass,
@@ -86,8 +96,6 @@ def calculate_study(payload: StudyCreate) -> StudyResult:
         credit = money(total_qres * Decimal("0.06"))
         warnings.append("ASC used the 6% rule because three years of prior QREs were not supplied.")
 
-    from datetime import datetime, timezone
-
     return StudyResult(
         id=str(uuid4()),
         created_at=datetime.now(timezone.utc),
@@ -106,6 +114,7 @@ class StudyState:
     result: StudyResult
     election: ElectionResult | None = None
     quarters: dict[int, QuarterResult] = field(default_factory=dict)
+    billing: BillingAccess | None = None
 
 
 class StudyStore:
@@ -114,12 +123,104 @@ class StudyStore:
     def __init__(self) -> None:
         self._items: dict[str, StudyState] = {}
         self._lock = RLock()
+        self._payroll: dict[str, PayrollImport] = {}
+        self._work: dict[str, WorkImport] = {}
 
     def create(self, payload: StudyCreate) -> StudyResult:
         result = calculate_study(payload)
         with self._lock:
             self._items[result.id] = StudyState(result=result)
         return result
+
+    def import_payroll(self, organization_id: str, payload: PayrollImport) -> int:
+        with self._lock:
+            self._payroll[organization_id] = payload
+        return len(payload.employees)
+
+    def import_work(self, organization_id: str, payload: WorkImport) -> int:
+        with self._lock:
+            current = self._work.get(organization_id)
+            items = payload.items if current is None else [*current.items, *payload.items]
+            self._work[organization_id] = WorkImport(items=items)
+        return len(payload.items)
+
+    def create_from_imports(
+        self, organization_id: str, payload: AutoStudyCreate
+    ) -> AutoStudyResult:
+        with self._lock:
+            payroll = self._payroll.get(organization_id)
+            work = self._work.get(organization_id)
+        if payroll is None or work is None:
+            raise ValueError("payroll and work data must both be imported first")
+
+        project_names = {project.name for project in payload.projects}
+        work_by_email: dict[str, list] = {}
+        for item in work.items:
+            if item.project_name in project_names:
+                work_by_email.setdefault(item.contributor_email.lower(), []).append(item)
+
+        expenses: list[ExpenseInput] = []
+        allocations: list[EmployeeAllocation] = []
+        excluded: list[str] = []
+        for employee in payroll.employees:
+            employee_work = work_by_email.get(employee.email.lower(), [])
+            if employee.country_code.upper() != "US" or not employee_work:
+                excluded.append(employee.external_id)
+                continue
+            total_effort = sum((item.effort_units for item in employee_work), Decimal("0"))
+            qualified_effort = sum(
+                (item.effort_units for item in employee_work if item.qualified_research),
+                Decimal("0"),
+            )
+            allocation = (qualified_effort / total_effort).quantize(Decimal("0.0001"))
+            qualified_wages = money(employee.gross_w2_wages * allocation)
+            by_project = {
+                project_name: [item for item in employee_work if item.project_name == project_name]
+                for project_name in {item.project_name for item in employee_work}
+            }
+            for project_name, project_work in by_project.items():
+                project_effort = sum((item.effort_units for item in project_work), Decimal("0"))
+                project_qualified = sum(
+                    (item.effort_units for item in project_work if item.qualified_research),
+                    Decimal("0"),
+                )
+                project_wages = money(employee.gross_w2_wages * project_effort / total_effort)
+                project_allocation = (project_qualified / project_effort).quantize(
+                    Decimal("0.0001")
+                )
+                evidence = [item.evidence_url for item in project_work if item.evidence_url]
+                expenses.append(
+                    ExpenseInput(
+                        project_name=project_name,
+                        category=ExpenseType.WAGE,
+                        payee=employee.full_name,
+                        gross_amount=project_wages,
+                        qualified_percentage=project_allocation,
+                        evidence_refs=evidence,
+                    )
+                )
+            allocations.append(
+                EmployeeAllocation(
+                    employee_id=employee.external_id,
+                    employee_name=employee.full_name,
+                    email=employee.email,
+                    gross_wages=employee.gross_w2_wages,
+                    qualified_percentage=allocation,
+                    qualified_wages=qualified_wages,
+                    matched_work_items=len(employee_work),
+                )
+            )
+        if not expenses:
+            raise ValueError("no US payroll employees matched imported work evidence")
+        result = self.create(
+            StudyCreate(
+                business=payload.business,
+                projects=payload.projects,
+                expenses=expenses,
+                prior_three_year_qres=payload.prior_three_year_qres,
+            )
+        )
+        return AutoStudyResult(study=result, allocations=allocations, excluded_employees=excluded)
 
     def get(self, study_id: str) -> StudyState | None:
         with self._lock:
@@ -132,7 +233,9 @@ class StudyStore:
                 return None
             if not state.result.payroll_eligibility.eligible:
                 raise ValueError("study is not eligible for the payroll tax election")
-            amount = money(min(payload.requested_amount, payload.annual_statutory_cap, state.result.asc_credit))
+            amount = money(
+                min(payload.requested_amount, payload.annual_statutory_cap, state.result.asc_credit)
+            )
             election = ElectionResult(
                 study_id=study_id,
                 elected_amount=amount,
@@ -148,8 +251,26 @@ class StudyStore:
                 },
             )
             state.election = election
+            state.billing = BillingAccess(study_id=study_id, paid=False)
             state.quarters.clear()
             return election
+
+    def unlock(self, study_id: str, invoice_id: str) -> BillingAccess | None:
+        with self._lock:
+            state = self._items.get(study_id)
+            if state is None or state.election is None:
+                return None
+            state.billing = BillingAccess(
+                study_id=study_id,
+                paid=True,
+                invoice_id=invoice_id,
+                unlocked_at=datetime.now(timezone.utc),
+            )
+            return state.billing
+
+    def has_form_access(self, study_id: str) -> bool:
+        state = self.get(study_id)
+        return bool(state and state.billing and state.billing.paid)
 
     def apply_quarter(self, study_id: str, payload: QuarterApply) -> QuarterResult | None:
         with self._lock:

@@ -1,4 +1,8 @@
 from decimal import Decimal
+import hashlib
+import hmac
+import json
+import time
 
 from fastapi.testclient import TestClient
 
@@ -54,7 +58,29 @@ def payload() -> dict:
     }
 
 
-def test_study_election_and_quarterly_carryforward() -> None:
+def unlock(study_id: str, monkeypatch) -> None:
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "test-secret")
+    event = {
+        "type": "invoice.payment_succeeded",
+        "data": {"object": {"id": "in_123", "metadata": {"study_id": study_id}}},
+    }
+    body = json.dumps(event, separators=(",", ":")).encode()
+    timestamp = str(int(time.time()))
+    signature = hmac.new(
+        b"test-secret", timestamp.encode() + b"." + body, hashlib.sha256
+    ).hexdigest()
+    response = client.post(
+        "/v1/webhooks/stripe",
+        content=body,
+        headers={
+            "Stripe-Signature": f"t={timestamp},v1={signature}",
+            "content-type": "application/json",
+        },
+    )
+    assert response.status_code == 200
+
+
+def test_study_election_and_quarterly_carryforward(monkeypatch) -> None:
     created = client.post("/v1/studies", json=payload())
     assert created.status_code == 201
     study = created.json()
@@ -68,6 +94,10 @@ def test_study_election_and_quarterly_carryforward() -> None:
     )
     assert elected.status_code == 200
     assert Decimal(elected.json()["elected_amount"]) == Decimal("22320.00")
+
+    locked = client.get(f"/v1/studies/{study['id']}/forms/6765")
+    assert locked.status_code == 402
+    unlock(study["id"], monkeypatch)
 
     applied = client.post(
         f"/v1/studies/{study['id']}/quarters",
@@ -97,5 +127,62 @@ def test_rejects_unknown_project() -> None:
     assert response.status_code == 422
 
 
+def test_imports_match_employees_to_qualified_work() -> None:
+    org = "org_123"
+    payroll = client.post(
+        f"/v1/organizations/{org}/imports/payroll",
+        json={
+            "provider": "gusto",
+            "employees": [
+                {
+                    "external_id": "emp_1",
+                    "email": "dev@example.com",
+                    "full_name": "Dev One",
+                    "job_title": "Engineer",
+                    "country_code": "US",
+                    "gross_w2_wages": "120000",
+                }
+            ],
+        },
+    )
+    assert payroll.status_code == 200
+    work = client.post(
+        f"/v1/organizations/{org}/imports/work",
+        json={
+            "items": [
+                {
+                    "external_id": "1",
+                    "source": "jira",
+                    "project_name": "New compiler",
+                    "contributor_email": "dev@example.com",
+                    "title": "Experiment",
+                    "effort_units": 8,
+                    "qualified_research": True,
+                },
+                {
+                    "external_id": "2",
+                    "source": "github",
+                    "project_name": "New compiler",
+                    "contributor_email": "dev@example.com",
+                    "title": "Maintenance",
+                    "effort_units": 2,
+                    "qualified_research": False,
+                },
+            ]
+        },
+    )
+    assert work.status_code == 200
+    base = payload()
+    generated = client.post(
+        f"/v1/organizations/{org}/auto-study",
+        json={"business": base["business"], "projects": base["projects"]},
+    )
+    assert generated.status_code == 200
+    assert Decimal(generated.json()["allocations"][0]["qualified_percentage"]) == Decimal("0.8000")
+    assert Decimal(generated.json()["study"]["total_qres"]) == Decimal("96000.00")
+
+
 def setup_function() -> None:
     store._items.clear()
+    store._payroll.clear()
+    store._work.clear()

@@ -144,3 +144,60 @@ class QuarterResult(BaseModel):
 class ApiError(BaseModel):
     detail: str
 
+
+class PayrollEmployee(BaseModel):
+    external_id: str = Field(min_length=1, max_length=200)
+    email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    full_name: str = Field(min_length=1, max_length=200)
+    job_title: str = Field(min_length=1, max_length=200)
+    country_code: str = Field(default="US", min_length=2, max_length=2)
+    gross_w2_wages: Money = Field(ge=0, max_digits=14, decimal_places=2)
+
+
+class PayrollImport(BaseModel):
+    provider: str = Field(pattern=r"^(gusto|rippling|adp|manual)$")
+    employees: list[PayrollEmployee] = Field(min_length=1)
+
+
+class WorkItem(BaseModel):
+    external_id: str = Field(min_length=1, max_length=200)
+    source: str = Field(pattern=r"^(github|jira|manual)$")
+    project_name: str = Field(min_length=1, max_length=200)
+    contributor_email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+    title: str = Field(min_length=1, max_length=500)
+    effort_units: Decimal = Field(default=Decimal("1"), gt=0, max_digits=10, decimal_places=2)
+    qualified_research: bool
+    evidence_url: str | None = Field(default=None, max_length=2000)
+
+
+class WorkImport(BaseModel):
+    items: list[WorkItem] = Field(min_length=1)
+
+
+class AutoStudyCreate(BaseModel):
+    business: BusinessInput
+    projects: list[ProjectInput] = Field(min_length=1)
+    prior_three_year_qres: list[Money] = Field(default_factory=list, max_length=3)
+
+
+class EmployeeAllocation(BaseModel):
+    employee_id: str
+    employee_name: str
+    email: str
+    gross_wages: Money
+    qualified_percentage: Decimal
+    qualified_wages: Money
+    matched_work_items: int
+
+
+class AutoStudyResult(BaseModel):
+    study: StudyResult
+    allocations: list[EmployeeAllocation]
+    excluded_employees: list[str]
+
+
+class BillingAccess(BaseModel):
+    study_id: str
+    paid: bool
+    invoice_id: str | None = None
+    unlocked_at: datetime | None = None
